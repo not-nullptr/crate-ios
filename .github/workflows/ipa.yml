@@ -19,10 +19,7 @@ permissions:
 
 jobs:
   ipa:
-    # xcode-27 is a larger runner only the upstream organization has: a fork's
-    # job waits for it forever. This builds on the standard image instead, and
-    # takes the newest Xcode it finds below.
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -34,25 +31,7 @@ jobs:
           versions=$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"$/\1/p' project.yml | sort -u)
           [ "$GITHUB_REF_NAME" = "v$versions" ] || {
               echo "tag $GITHUB_REF_NAME, but project.yml says $versions" >&2; exit 1; }
-      - name: Xcode
-        run: |
-          ls -d /Applications/Xcode*.app
-          # 27.1 where the image has it, else the newest it does: sorted by
-          # version, not by name, which puts Xcode_16 before Xcode_26.
-          for candidate in /Applications/Xcode_27.1.app $(ls -d /Applications/Xcode*.app | sort -rV); do
-              if [ -d "$candidate" ]; then
-                  echo "using $candidate"
-                  sudo xcode-select -s "$candidate"
-                  break
-              fi
-          done
-          xcodebuild -version
-          # Xcode 16 and later install platforms on demand, and a build needs iOS.
-          if ! xcodebuild -showsdks | grep -q 'iphoneos'; then
-              echo "no iOS platform here; downloading it"
-              sudo xcodebuild -downloadPlatform iOS
-          fi
-          xcodebuild -showsdks | grep -i ios
+      - run: sudo xcode-select -s /Applications/Xcode_27.1.app
       - run: brew install xcodegen
       - name: Frameworks
         env:
