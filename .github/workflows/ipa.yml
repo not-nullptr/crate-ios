@@ -36,8 +36,10 @@ jobs:
               echo "tag $GITHUB_REF_NAME, but project.yml says $versions" >&2; exit 1; }
       - name: Xcode
         run: |
-          # 27.1 where the image has it; the newest 27; whatever else there is.
-          for candidate in /Applications/Xcode_27.1.app /Applications/Xcode_27*.app /Applications/Xcode*.app; do
+          ls -d /Applications/Xcode*.app
+          # 27.1 where the image has it, else the newest it does: sorted by
+          # version, not by name, which puts Xcode_16 before Xcode_26.
+          for candidate in /Applications/Xcode_27.1.app $(ls -d /Applications/Xcode*.app | sort -rV); do
               if [ -d "$candidate" ]; then
                   echo "using $candidate"
                   sudo xcode-select -s "$candidate"
@@ -45,6 +47,12 @@ jobs:
               fi
           done
           xcodebuild -version
+          # Xcode 16 and later install platforms on demand, and a build needs iOS.
+          if ! xcodebuild -showsdks | grep -q 'iphoneos'; then
+              echo "no iOS platform here; downloading it"
+              sudo xcodebuild -downloadPlatform iOS
+          fi
+          xcodebuild -showsdks | grep -i ios
       - run: brew install xcodegen
       - name: Frameworks
         env:
