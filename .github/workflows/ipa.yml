@@ -22,7 +22,7 @@ jobs:
     # xcode-27 is a larger runner only the upstream organization has: a fork's
     # job waits for it forever. This builds on the standard image instead, and
     # takes the newest Xcode it finds below.
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
