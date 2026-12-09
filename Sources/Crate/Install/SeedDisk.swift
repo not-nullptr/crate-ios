@@ -43,6 +43,14 @@ struct SeedDisk {
             passwd: "\(SHA512Crypt.hash(password))"
         ssh_pwauth: true
         timezone: \(timeZone)
+        # A shell on the virtio console too (hvc0): crate sizes that tty from the
+        # terminal it draws, which the serial port has no way to learn. Images
+        # built after 0.3.0 do this themselves; this is what makes a machine
+        # installed from an older image seamless as well. Once: cloud-init never
+        # sets a machine up twice.
+        runcmd:
+          - systemctl enable serial-getty@hvc0
+          - systemctl start serial-getty@hvc0 || true
 
         """
     }
