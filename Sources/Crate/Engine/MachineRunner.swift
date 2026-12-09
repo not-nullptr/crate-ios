@@ -12,11 +12,14 @@ import Observation
 /// crate runs one machine per process, so crate has one of these. The guest's
 /// code runs from the region JITSession claimed at launch: crate never asks a
 /// debugger for memory itself. The console is the serial port (ttyAMA0), which
-/// shows the kernel from its first line; ConsoleBridge carries it to the
-/// screen. The display is a virtio GPU the guest draws on in software (2D), with
-/// a virtio keyboard and tablet; DisplayBridge carries frames out and input in.
-/// The network is user-mode, through libslirp (Scripts/build-slirp.sh): the
-/// guest gets 10.0.2.15 by DHCP and reaches the internet through crate.
+/// shows the kernel from its first line, and a virtio console (hvc0) whose tty
+/// the images put a getty on: crate can set that one's size, so a terminal
+/// program there knows the screen it is drawing on. ConsoleBridge carries both
+/// to the screen. The display is a virtio GPU the guest draws on in software
+/// (2D), with a virtio keyboard and tablet; DisplayBridge carries frames out and
+/// input in. The network is user-mode, through libslirp
+/// (Scripts/build-slirp.sh): the guest gets 10.0.2.15 by DHCP and reaches the
+/// internet through crate.
 @MainActor @Observable
 final class MachineRunner {
     enum Phase: Equatable {
@@ -305,6 +308,15 @@ final class MachineRunner {
                 var callbacks = console.callbacks
                 var index: UInt32 = 0
                 return check(crate_config_add_console(config, CRATE_CONSOLE_SERIAL, &callbacks, &index), "the console")
+            },
+            {
+                // ConsoleBridge knows these by their numbers, serial then this.
+                var callbacks = console.callbacks
+                var index: UInt32 = 0
+                if let failure = check(crate_config_add_console(config, CRATE_CONSOLE_VIRTIO, &callbacks, &index), "the terminal") {
+                    return failure
+                }
+                return index == 1 ? nil : "the terminal is console \(index), not the second."
             },
             {
                 var callbacks = display.callbacks

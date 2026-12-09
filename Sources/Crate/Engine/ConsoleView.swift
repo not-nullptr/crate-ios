@@ -70,9 +70,14 @@ struct ConsoleView: UIViewRepresentable {
             bridge.send(data)
         }
 
-        // A serial console has no window size to report, no title and no
-        // working directory; the rest needs nothing yet.
-        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+        /// The view's grid is the guest's: the virtio console's tty reports it
+        /// from here, and a full-screen program relayouts for it, SIGWINCH and
+        /// all, as the iPhone turns or folds.
+        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+            bridge.sizeChanged(cols: newCols, rows: newRows)
+        }
+        // A console has no title and no working directory; the rest needs
+        // nothing yet.
         func setTerminalTitle(source: TerminalView, title: String) {}
         func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
         func scrolled(source: TerminalView, position: Double) {}

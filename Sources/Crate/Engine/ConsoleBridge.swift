@@ -5,13 +5,22 @@
 import CrateEngine
 import Foundation
 
-/// The VM's serial console, between crate's threads and the screen.
+/// The VM's console, between crate's threads and the screen.
+///
+/// Two consoles feed it, as MachineRunner adds them: the serial port (ttyAMA0),
+/// which has the kernel's boot from its first line, and a virtio console
+/// (hvc0), whose tty the images put a getty on because crate can size it. The
+/// view shows the boot until the virtio console prints, and the virtio console
+/// alone from then on: a kernel message arriving in the middle of a full-screen
+/// program is worse than not seeing it. Typing follows the same rule, and the
+/// view's size in cells goes to the virtio console, the only one whose size
+/// crate can set.
 ///
 /// Output comes from the guest's CPU threads, a byte or a few at a time, and
 /// must not wait on the screen: it's queued, and handed to the view on the main
-/// thread in batches. Everything this boot printed is kept, up to a limit, so a
+/// thread in batches. Everything this boot showed is kept, up to a limit, so a
 /// view that opens later starts with the boot so far. Input goes the other way:
-/// the UART takes only a few bytes at a time, so what it refuses waits until
+/// a console takes only a few bytes at a time, so what it refuses waits until
 /// crate says it has room again.
 ///
 /// The output also goes to Library/Caches/console.log, a boot's worth, so a
@@ -19,14 +28,21 @@ import Foundation
 final class ConsoleBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var machine: OpaquePointer?
-    /// The serial console is the machine's first and only console.
-    private let index: UInt32 = 0
+    /// The consoles' numbers, in the order MachineRunner adds them: the serial
+    /// port first (crate takes one at most), then the virtio console.
+    private static let serial: UInt32 = 0
+    private static let virtio: UInt32 = 1
 
     private var shown: [UInt8] = []
     private var unsent: [UInt8] = []
     private var flushScheduled = false
     private var typed: [UInt8] = []
     private var sink: (@MainActor ([UInt8]) -> Void)?
+    /// The virtio console has printed: a shell is there now, so the view and
+    /// the keyboard follow it rather than the serial console.
+    private var shell = false
+    /// The view's size in cells, for the guest; nil until the view has laid out.
+    private var size: (cols: Int, rows: Int)?
     #if DEBUG
     private var pretending = false
     #endif
@@ -45,10 +61,10 @@ final class ConsoleBridge: @unchecked Sendable {
         crate_console_callbacks(
             size: MemoryLayout<crate_console_callbacks>.size,
             context: Unmanaged.passUnretained(self).toOpaque(),
-            output: { context, _, bytes, length in
+            output: { context, console, bytes, length in
                 guard let context, let bytes else { return }
                 Unmanaged<ConsoleBridge>.fromOpaque(context).takeUnretainedValue()
-                    .output(UnsafeBufferPointer(start: bytes, count: length))
+                    .output(console, UnsafeBufferPointer(start: bytes, count: length))
             },
             input_ready: { context, _ in
                 guard let context else { return }
@@ -64,6 +80,7 @@ final class ConsoleBridge: @unchecked Sendable {
             typed.removeAll()
             logPending.removeAll()
             logged = 0
+            shell = false
         }
         // Logging off (Settings > Logs) keeps no file of the console.
         guard AppLog.isOn else { return }
@@ -71,7 +88,13 @@ final class ConsoleBridge: @unchecked Sendable {
     }
 
     func attach(machine: OpaquePointer) {
-        lock.withLock { self.machine = machine }
+        let size = lock.withLock { () -> (cols: Int, rows: Int)? in
+            self.machine = machine
+            return self.size
+        }
+        // The guest starts out with no size of its own: give it the one the
+        // view had last time, so a boot begins with the right grid.
+        if let size { setSize(size.cols, size.rows) }
     }
 
     /// The machine stopped: typing goes nowhere now.
@@ -100,13 +123,30 @@ final class ConsoleBridge: @unchecked Sendable {
         lock.withLock { sink = nil }
     }
 
+    /// The view's size in cells, which is the guest's too: its tty reports it,
+    /// and full-screen programs draw for the screen they are really on.
+    func sizeChanged(cols: Int, rows: Int) {
+        guard cols > 0, rows > 0 else { return }
+        lock.withLock { size = (cols, rows) }
+        setSize(cols, rows)
+    }
+
+    private func setSize(_ cols: Int, _ rows: Int) {
+        let machine = lock.withLock { self.machine }
+        guard let machine else { return }
+        // A serial console refuses this, and an older guest image never opened
+        // the virtio one: the size then stays 0 and the guest assumes its own,
+        // as it always did.
+        _ = crate_console_set_size(machine, Self.virtio, UInt32(cols), UInt32(rows))
+    }
+
     /// What the person typed, for the guest.
     func send(_ bytes: ArraySlice<UInt8>) {
         #if DEBUG
         if lock.withLock({ pretending }) {
             // Return as a new line, delete as rubbing out, the rest as itself.
             let echo = bytes.flatMap { $0 == 13 ? [13, 10] : $0 == 127 ? [8, 32, 8] : [$0] }
-            echo.withUnsafeBufferPointer { output($0) }
+            echo.withUnsafeBufferPointer { output(Self.serial, $0) }
             return
         }
         #endif
@@ -122,16 +162,14 @@ final class ConsoleBridge: @unchecked Sendable {
     /// VM.
     func pretend(_ text: String) {
         lock.withLock { pretending = true }
-        Array(text.utf8).withUnsafeBufferPointer { output($0) }
+        Array(text.utf8).withUnsafeBufferPointer { output(Self.serial, $0) }
     }
     #endif
 
     // MARK: - crate's side, on the guest's threads
 
-    private func output(_ bytes: UnsafeBufferPointer<UInt8>) {
+    private func output(_ console: UInt32, _ bytes: UnsafeBufferPointer<UInt8>) {
         lock.withLock {
-            shown.append(contentsOf: bytes)
-            if shown.count > Self.keep { shown.removeFirst(shown.count - Self.keep) }
             if logged < Self.keep, AppLog.isOn {
                 logPending.append(contentsOf: bytes)
                 logged += bytes.count
@@ -140,6 +178,13 @@ final class ConsoleBridge: @unchecked Sendable {
                     logQueue.asyncAfter(deadline: .now() + 0.25) { self.writeLog() }
                 }
             }
+            let fromShell = console == Self.virtio
+            if fromShell { shell = true }
+            // The boot is the serial console's, until the shell answers on the
+            // virtio one; after that only the shell is on screen.
+            if !fromShell, shell { return }
+            shown.append(contentsOf: bytes)
+            if shown.count > Self.keep { shown.removeFirst(shown.count - Self.keep) }
             guard sink != nil else { return }
             unsent.append(contentsOf: bytes)
             if !flushScheduled {
@@ -156,7 +201,10 @@ final class ConsoleBridge: @unchecked Sendable {
     /// Offers what's typed and unsent; crate takes what fits. Under `lock`.
     private func writeTyped() {
         guard let machine, !typed.isEmpty else { return }
-        let taken = typed.withUnsafeBufferPointer { crate_console_write(machine, index, $0.baseAddress, $0.count) }
+        // The shell's console once it has printed; the serial port until then,
+        // which is where a boot's questions are answered.
+        let console = shell ? Self.virtio : Self.serial
+        let taken = typed.withUnsafeBufferPointer { crate_console_write(machine, console, $0.baseAddress, $0.count) }
         typed.removeFirst(taken)
     }
 
